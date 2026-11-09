@@ -12,12 +12,15 @@
  *               { type: 'draft', questions: [{ id, q, maxLength?, short?, type?, hint? } | { id, q, options, multi?, hint? }],
  *                 job: { title, company, url, description },
  *                 profile: {...}, resume: { name, type, data } }
- * Messages out: { ok: true, version, claude } | { ok: true, answers: [{ id, text }] } | { ok: false, error }
+ *               { type: 'documents', kinds: ['resume', 'cover'], job, profile, resume }
+ * Messages out: { ok: true, version, claude } | { ok: true, answers: [{ id, text }] }
+ *               | { ok: true, resume?: { name, type, size, data }, cover?: { name, type, size, data } } | { ok: false, error }
  */
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { resumePdf, coverPdf } = require('./pdf.js');
 
 const CLAUDE = process.env.APPLYLOG_CLAUDE || 'claude';
 const MODEL = process.env.APPLYLOG_MODEL || ''; // empty = your Claude Code default
@@ -107,24 +110,28 @@ const describe = (x) => {
   return `- id ${x.id} (${kind}${x.maxLength ? `, limit ${x.maxLength} characters` : ''}): ${x.q}${hint}`;
 };
 
+const profileLines = (profile) => Object.entries(PROFILE_LABELS)
+  .filter(([k]) => profile && profile[k])
+  .map(([k, label]) => `${label}: ${profile[k]}`).join('\n') || '(empty)';
+
+const jobBlock = (job) => [
+  `<job title="${job.title || ''}" company="${job.company || ''}" url="${job.url || ''}">`,
+  job.description || '(No job description found on the page.)',
+  '</job>'
+];
+
 function buildPrompt({ questions, job, profile }, resumeFile) {
-  const prof = Object.entries(PROFILE_LABELS)
-    .filter(([k]) => profile && profile[k])
-    .map(([k, label]) => `${label}: ${profile[k]}`).join('\n');
-  const qs = questions.map(describe).join('\n');
   return [
     resumeFile
       ? `The candidate's resume is in ${resumeFile}. Read it first.`
       : 'No resume is available; rely on the profile only and keep claims modest.',
     '',
-    '<profile>', prof || '(empty)', '</profile>',
+    '<profile>', profileLines(profile), '</profile>',
     '',
-    `<job title="${job.title || ''}" company="${job.company || ''}" url="${job.url || ''}">`,
-    job.description || '(No job description found on the page.)',
-    '</job>',
+    ...jobBlock(job),
     '',
     'Answer each of these application questions:',
-    qs,
+    questions.map(describe).join('\n'),
     '',
     'Return one answer per id through the structured output.'
   ].join('\n');
@@ -145,35 +152,150 @@ function saveResume(resume, dir) {
   return path.basename(file);
 }
 
+/** One `claude -p` run in `dir`, with only the Read tool. Returns the structured output. */
+async function askClaude({ system, schema, prompt, dir }) {
+  const args = [
+    '-p', '--output-format', 'json', '--json-schema', schema,
+    '--system-prompt', system,
+    '--tools', 'Read', '--allowedTools', 'Read', '--permission-mode', 'dontAsk',
+    '--setting-sources', '', '--strict-mcp-config', '--no-session-persistence'
+  ];
+  if (MODEL) args.push('--model', MODEL);
+  const { code, out, err } = await run(args, dir, prompt);
+  let res;
+  try { res = JSON.parse(out); } catch (e) {
+    throw new Error((err || out || `claude exited with code ${code}`).trim().slice(0, 300));
+  }
+  if (res.is_error) {
+    const text = String(res.result || 'Claude returned an error');
+    if (/authenticat|log ?in|oauth/i.test(text)) throw new Error('The claude CLI isn\'t logged in. Run `claude` in Terminal and log in with your Claude account.');
+    throw new Error(text.slice(0, 300));
+  }
+  if (res.structured_output) return res.structured_output;
+  // Fall back to JSON written into the plain result text
+  try { return JSON.parse(String(res.result).match(/\{[\s\S]*\}/)[0]); } catch (e) { return {}; }
+}
+
 async function draft(msg) {
   if (!Array.isArray(msg.questions) || !msg.questions.length) return { ok: true, answers: [] };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'applylog-'));
   try {
     const resumeFile = saveResume(msg.resume, dir);
-    const args = [
-      '-p', '--output-format', 'json', '--json-schema', SCHEMA,
-      '--system-prompt', SYSTEM,
-      '--tools', 'Read', '--allowedTools', 'Read', '--permission-mode', 'dontAsk',
-      '--setting-sources', '', '--strict-mcp-config', '--no-session-persistence'
-    ];
-    if (MODEL) args.push('--model', MODEL);
-    const { code, out, err } = await run(args, dir, buildPrompt({ ...msg, job: msg.job || {} }, resumeFile));
-    let res;
-    try { res = JSON.parse(out); } catch (e) {
-      throw new Error((err || out || `claude exited with code ${code}`).trim().slice(0, 300));
-    }
-    if (res.is_error) {
-      const text = String(res.result || 'Claude returned an error');
-      if (/authenticat|log ?in|oauth/i.test(text)) throw new Error('The claude CLI isn\'t logged in. Run `claude` in Terminal and log in with your Claude account.');
-      throw new Error(text.slice(0, 300));
-    }
-    let answers = (res.structured_output && res.structured_output.answers) || [];
-    if (!answers.length) {
-      // Fall back to JSON written into the plain result text
-      try { answers = JSON.parse(String(res.result).match(/\{[\s\S]*\}/)[0]).answers || []; } catch (e) { /* no JSON */ }
-    }
+    const out = await askClaude({ system: SYSTEM, schema: SCHEMA, prompt: buildPrompt({ ...msg, job: msg.job || {} }, resumeFile), dir });
+    const answers = out.answers || [];
     if (!answers.length) throw new Error('Claude didn\'t return any drafts.');
     return { ok: true, answers };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------- A resume and cover letter written for one role, as files for upload-only fields ----------
+
+const str = { type: 'string' };
+const strs = { type: 'array', items: str };
+const DOC_SCHEMA = JSON.stringify({
+  type: 'object',
+  properties: {
+    name: str,
+    contact: strs,
+    summary: str,
+    sections: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          heading: str,
+          items: {
+            type: 'array',
+            items: { type: 'object', properties: { title: str, org: str, location: str, dates: str, bullets: strs }, required: ['title'] }
+          },
+          lines: strs
+        },
+        required: ['heading']
+      }
+    },
+    coverLetter: strs
+  },
+  required: ['name', 'contact']
+});
+
+const DOC_SYSTEM = `You prepare a candidate's application documents for one specific job: a version of their resume tailored to the role, and a cover letter. You return the content as structured data; a program typesets it.
+
+Always return "name" (the candidate's name as written on the resume) and "contact" (each contact item on the resume as its own string, copied exactly: email, phone, city, links).
+
+THE TAILORED RESUME ("summary" and "sections")
+
+The resume must stay true. Every employer, job title, school, degree, date, number, tool and skill in your version must already be in the candidate's resume. Never add a skill, technology, keyword, metric or responsibility the resume doesn't show, even when the job asks for it, and never change a title, a date or a number. The candidate has to be able to defend every line in an interview.
+
+What you may change is emphasis:
+- Order sections, entries, bullets and skills so what matters most to this job comes first. Keep jobs within a section in the order the resume has them.
+- Reword a bullet to lead with the part this job cares about, using the job description's own terms where they honestly describe the same work.
+- Drop bullets, projects or activities that don't help for this role when space is short. Keep every job and every degree.
+- List the skills this job asks for first, among the ones the resume has.
+
+Aim for one page: roughly 350 to 550 words in all, bullets of one or two lines. Give "summary" only if the resume has a summary or objective; otherwise leave it empty.
+
+Each section has a "heading" and either "items" or "lines", or both:
+- "items" are dated entries (jobs, degrees, projects): "title" is the job title, degree or project name; "org" the employer or school; "location" and "dates" as the resume writes them; "bullets" the accomplishments, without bullet characters.
+- "lines" are plain lines such as skills, written "Languages: Python, C++" with the label first.
+
+THE COVER LETTER ("coverLetter")
+
+One string per paragraph, three or four paragraphs, 220 to 330 words in all, in the first person. Give only the body: no date, address, greeting or sign-off, which are added for you. Connect specific things the candidate has done to specific things this role needs, and name the company. Ground every claim in the resume and profile; never invent experience. Avoid generic praise, clichés ("I am passionate about", "fast-paced environment") and restating the resume line by line.
+
+Plain text everywhere: no markdown, no placeholders like [Company]. Return only the documents you're asked for. The candidate reads both before submitting.`;
+
+const fileSafe = (s) => String(s || '').normalize('NFKD').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
+const asFile = (name, buf) => ({ name, type: 'application/pdf', size: buf.length, data: buf.toString('base64') });
+
+async function documents(msg) {
+  const kinds = (msg.kinds || []).filter((k) => k === 'cover' || (k === 'resume' && msg.resume && msg.resume.data));
+  if (!kinds.length) return { ok: true };
+  const job = msg.job || {};
+  const profile = msg.profile || {};
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'applylog-'));
+  try {
+    const resumeFile = saveResume(msg.resume, dir);
+    if (kinds.includes('resume') && !resumeFile) throw new Error('Claude can\'t read that resume file. Save it as a PDF or Word document.');
+    const wanted = [];
+    if (kinds.includes('resume')) wanted.push('- The resume, tailored to this job ("summary" and "sections").');
+    if (kinds.includes('cover')) wanted.push('- A cover letter for this job ("coverLetter").');
+    const prompt = [
+      resumeFile
+        ? `The candidate's resume is in ${resumeFile}. Read it first.`
+        : 'No resume is available; rely on the profile only and keep claims modest.',
+      '',
+      '<profile>', profileLines(profile), '</profile>',
+      '',
+      ...jobBlock(job),
+      '',
+      'Prepare:',
+      ...wanted
+    ].join('\n');
+    const out = await askClaude({ system: DOC_SYSTEM, schema: DOC_SCHEMA, prompt, dir });
+    const name = String(out.name || '').trim() || [profile.firstName, profile.lastName].filter(Boolean).join(' ');
+    const contact = Array.isArray(out.contact) && out.contact.length ? out.contact
+      : [profile.email, profile.phone, profile.linkedin].filter(Boolean);
+    // Jordan_Rivera_Resume_Acme.pdf
+    const fileName = (kind) => `${[fileSafe(name), kind, fileSafe(job.company)].filter(Boolean).join('_')}.pdf`;
+    const reply = { ok: true };
+    if (kinds.includes('resume')) {
+      const sections = (out.sections || []).filter((s) => s && ((s.items || []).length || (s.lines || []).length));
+      if (sections.length) reply.resume = asFile(fileName('Resume'), resumePdf({ name, contact, summary: out.summary, sections }));
+    }
+    if (kinds.includes('cover')) {
+      // Claude sometimes adds the greeting and sign-off anyway
+      const paragraphs = (out.coverLetter || []).flatMap((p) => String(p).split(/\n\s*\n/)).map((p) => p.trim())
+        .filter((p) => p && !/^(dear\b.{0,60}|sincerely|best regards|kind regards|regards|best|thank you)[,:.]?$/i.test(p) && p !== name);
+      if (paragraphs.length) {
+        const date = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+        reply.cover = asFile(fileName('Cover_Letter'),
+          coverPdf({ name, contact, date, company: job.company, title: job.title, paragraphs }));
+      }
+    }
+    if (!reply.resume && !reply.cover) throw new Error('Claude didn\'t return the documents.');
+    return reply;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -186,9 +308,11 @@ async function draft(msg) {
       const { out } = await run(['--version'], os.tmpdir());
       let loggedIn = null;
       try { loggedIn = JSON.parse((await run(['auth', 'status'], os.tmpdir())).out).loggedIn; } catch (e) { /* older CLI */ }
-      send({ ok: true, version: 1, claude: out.trim(), loggedIn });
+      send({ ok: true, version: 2, claude: out.trim(), loggedIn });
     } else if (msg.type === 'draft') {
       send(await draft(msg));
+    } else if (msg.type === 'documents') {
+      send(await documents(msg));
     } else {
       send({ ok: false, error: `Unknown message type ${msg.type}` });
     }

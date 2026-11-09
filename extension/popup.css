@@ -56,6 +56,10 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .secondary:hover { border-color: var(--accent); }
 .secondary:disabled { opacity: .6; cursor: wait; }
 #autofillMsg { margin: 4px 0 6px; min-height: 0; }
+.docs { margin: 0 0 8px; text-align: center; font-size: 12px; color: var(--ink-2); }
+.docs a { margin-left: 6px; color: var(--accent); font-weight: 600; text-decoration: none; }
+.docs a:hover { text-decoration: underline; }
+.docs.err { color: var(--bad); }
 .remember { display: block; margin: 0 auto 10px; font-size: 12px; color: var(--ink-2); }
 .due { background: #fef7e0; color: #7a5a00; border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; font-size: 12px; }
 .hint { color: var(--ink-2); font-size: 11px; }

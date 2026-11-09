@@ -360,9 +360,32 @@ async function initResumePicker() {
 
 $('resumePick').addEventListener('change', (e) => chrome.storage.local.set({ resumeId: e.target.value }));
 
+// The resume and cover letter Claude wrote for the job in this tab (kept by the background worker)
+const DOCS_MAX_AGE = 3 * 60 * 60 * 1000;
+async function docsFor(tab) {
+  const key = `docs_${tab.id}`;
+  const { [key]: docs } = await chrome.storage.session.get(key);
+  let origin = '';
+  try { origin = new URL(tab.url).origin; } catch (e) { return null; }
+  return docs && docs.origin === origin && Date.now() - docs.updated < DOCS_MAX_AGE ? docs : null;
+}
+
+/** Links to read the files written for this role; `note` replaces the usual line (while Claude works, or when it fails). */
+async function showDocs(note = '', type = '') {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const docs = tab ? await docsFor(tab) : null;
+  $('docsRow').hidden = !docs && !note;
+  $('docsRow').className = `docs ${type}`;
+  $('docsText').textContent = note || 'Written for this role, read before you submit:';
+  for (const [id, kind] of [['docResume', 'resume'], ['docCover', 'cover']]) {
+    $(id).hidden = !(docs && docs[kind]);
+    if (docs && docs[kind]) $(id).href = `doc.html?tab=${tab.id}&kind=${kind}`;
+  }
+}
+
 $('autofillBtn').addEventListener('click', async () => {
-  const { profile = {}, answers = [], draftsEnabled = true, experience = [] } =
-    await chrome.storage.local.get(['profile', 'answers', 'draftsEnabled', 'experience']);
+  const { profile = {}, answers = [], draftsEnabled = true, tailorResume = true, experience = [] } =
+    await chrome.storage.local.get(['profile', 'answers', 'draftsEnabled', 'tailorResume', 'experience']);
   const resume = await getActiveResume();
   if (!Object.values(profile).some(Boolean)) {
     showAutofillMsg('Add your details under ⚙ Settings → Autofill profile first.', 'err');
@@ -382,22 +405,28 @@ $('autofillBtn').addEventListener('click', async () => {
     });
     const results = await chrome.scripting.executeScript({
       target, func: (data) => window.__applylog && window.__applylog.fill(data),
-      args: [{ profile, answers, resume, drafts: draftsEnabled, job, experience }]
+      args: [{ profile, answers, resume, drafts: draftsEnabled, tailor: tailorResume, job, experience }]
     });
     const filled = [], saved = [], missing = [], drafting = [];
+    const docs = new Set();
     for (const { result } of results) {
       if (!result) continue;
       filled.push(...result.filled);
       saved.push(...result.saved);
       missing.push(...result.missing);
       drafting.push(...(result.drafting || []));
+      for (const kind of result.docs || []) docs.add(kind);
+    }
+    if (docs.size) {
+      const names = [docs.has('resume') && 'a resume', docs.has('cover') && 'a cover letter'].filter(Boolean).join(' and ');
+      showDocs(`Claude is writing ${names} for this role. ${docs.size > 1 ? 'They upload' : 'It uploads'} when ready, in about a minute.`);
     }
     const total = filled.length + saved.length;
     let text = total ? `✓ Filled ${total} field${total === 1 ? '' : 's'}` : 'No matching empty fields found';
     if (saved.length) text += ` (${saved.length} from saved answers, in blue)`;
     if (missing.length) text += `. Still needs you: ${missing.slice(0, 4).join('; ')}${missing.length > 4 ? ` +${missing.length - 4} more` : ''}`;
     if (drafting.length) text += `. Asking Claude about ${drafting.length} question${drafting.length === 1 ? '' : 's'} (purple when ready, under a minute; you can close this)`;
-    showAutofillMsg(text + '. Review before submitting.', total || drafting.length ? 'ok' : '');
+    showAutofillMsg(text + '. Review before submitting.', total || drafting.length || docs.size ? 'ok' : '');
   } catch (err) {
     showAutofillMsg('Can’t fill this page.', 'err');
   } finally {
@@ -440,12 +469,16 @@ $('recordBtn').addEventListener('click', async () => {
     }
     const answers = [...merged].map(([question, answer]) => ({ question, answer }));
     const { lastAutofillResume } = await chrome.storage.local.get('lastAutofillResume');
-    const resume = lastAutofillResume && lastAutofillResume.url === $('url').value.trim()
-      ? lastAutofillResume.resume : await getActiveResume();
+    // The resume Claude tailored for this job is the one that was uploaded
+    const docs = await docsFor(tab);
+    const resume = docs && docs.resume ? { id: '', label: `${docs.base || 'Resume'}, tailored`, ...docs.resume }
+      : lastAutofillResume && lastAutofillResume.url === $('url').value.trim()
+        ? lastAutofillResume.resume : await getActiveResume();
     const job = {
       url: $('url').value.trim(), title: $('title').value.trim(), company: $('company').value.trim(),
       savedAt: new Date().toISOString(), answers,
-      resume: resume ? { id: resume.id, label: resume.label, name: resume.name, type: resume.type, size: resume.size, data: resume.data } : null
+      resume: resume ? { id: resume.id, label: resume.label, name: resume.name, type: resume.type, size: resume.size, data: resume.data } : null,
+      cover: docs && docs.cover ? docs.cover : null
     };
     const { applicationRecords = [] } = await chrome.storage.local.get('applicationRecords');
     const records = applicationRecords.filter((x) => x.url !== job.url);
@@ -462,6 +495,11 @@ $('recordBtn').addEventListener('click', async () => {
 });
 
 chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type === 'docsDone') {
+    if (msg.ok) showDocs();
+    else showDocs(`Couldn’t write files for this role: ${String(msg.error).replace(/[.\s]*$/, '')}. A resume upload gets your saved resume instead.`, 'err');
+    return;
+  }
   if (msg.type !== 'draftDone') return;
   if (msg.ok) showAutofillMsg(`✓ Claude answered ${msg.count} question${msg.count === 1 ? '' : 's'} (purple). Check them before submitting; any left red need you.`, 'ok');
   else showAutofillMsg(`Couldn’t draft answers: ${msg.error}`, 'err');
@@ -632,4 +670,5 @@ $('openOptions').addEventListener('click', openOptions);
 $('setupBtn').addEventListener('click', openOptions);
 
 initResumePicker();
+showDocs();
 init();

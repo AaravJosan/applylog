@@ -142,6 +142,7 @@
   let P = {};
   let LIB = [];
   let RESUME = null;
+  let TAILOR = false; // have Claude write a resume for this role instead of uploading yours as it is
   let DRAFTS = false;
   let PAGE_JOB = null; // job details from the top page, when this form is in an iframe
   let EXPERIENCE = []; // your jobs, most recent first
@@ -675,18 +676,19 @@
     return type === 'month' ? `${y}-${pad(m)}` : `${y}-${pad(m)}-${pad(d)}`;
   }
 
-  async function fillResume(input) {
-    const bytes = Uint8Array.from(atob(RESUME.data), (c) => c.charCodeAt(0));
+  /** Puts a stored file ({ name, type, data in base64 }) into an upload field. */
+  async function attach(input, doc) {
+    const bytes = Uint8Array.from(atob(doc.data), (c) => c.charCodeAt(0));
     const file = () => {
       const dt = new DataTransfer();
-      dt.items.add(new File([bytes], RESUME.name, { type: RESUME.type || 'application/pdf' }));
+      dt.items.add(new File([bytes], doc.name, { type: doc.type || 'application/pdf' }));
       return dt;
     };
     input.files = file().files;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
     // Some upload widgets (Ashby's dropzone) only react to a drop
-    if (await waitFor(() => roots().some((r) => (r === document ? r.body : r).textContent.includes(RESUME.name)), 1500)) return;
+    if (await waitFor(() => roots().some((r) => (r === document ? r.body : r).textContent.includes(doc.name)), 1500)) return;
     const zone = input.closest('[role=presentation], [class*="drop" i], [class*="upload" i]') || up(input);
     const dt = file();
     for (const type of ['dragenter', 'dragover', 'drop']) {
@@ -907,16 +909,25 @@
     let found = 0;
     const fresh = (el) => { if (seen.has(el) || !el.isConnected) return false; seen.add(el); found++; return true; };
 
-    // Resume upload
+    // Resume and cover letter uploads
     const files = all('input[type=file]');
     for (const input of files) {
-      if (!fresh(input) || !RESUME || input.files.length || input.disabled) continue;
+      if (!fresh(input) || input.files.length || input.disabled) continue;
       const q = norm([questionFor(input), input.name, input.id, input.getAttribute('data-automation-id'), hostHints(input)].join(' '));
       // SmartRecruiters' "Apply with resume" box parses the file into the form, over what we fill
-      if (/cover|apply with/.test(q)) continue;
+      if (/apply with/.test(q)) continue;
+      if (/cover/.test(q)) {
+        // Claude writes the letter as a file, unless the form lets it be typed (handled below)
+        if (DRAFTS && !canTypeInstead(input)) askDoc(input, 'cover');
+        continue;
+      }
+      if (!RESUME) continue;
       if (/resume|\bcv\b/.test(q) || files.length === 1) {
-        await fillResume(input);
-        mark(input.closest('div') || input, 'profile', '', 'resume');
+        if (TAILOR) askDoc(input, 'resume');
+        else {
+          await attach(input, RESUME);
+          mark(input.closest('div') || input, 'profile', '', 'resume');
+        }
       }
     }
 
@@ -1244,6 +1255,67 @@
     report.asks.push({ el, q: tidy(q), options, apply, stillEmpty, multi, required, hint: hintFor(q) });
   }
 
+  // ---------- A resume and cover letter written for this role ----------
+
+  const uploadBox = (input) => input.closest('div') || up(input) || input;
+  // Greenhouse offers "Enter manually" beside the upload; the letter is typed into that box instead
+  const canTypeInstead = (input) => {
+    const group = input.closest('[role=group], .field-wrapper, fieldset');
+    return !!group && (!!group.querySelector('textarea') || all('button', group).some((b) => /^enter manually$/i.test(textOf(b))));
+  };
+
+  function askDoc(input, kind) {
+    pending(uploadBox(input));
+    report.docs.push({ el: input, kind });
+  }
+
+  /**
+   * Asks Claude for the files these upload fields need and attaches them. If the tailored resume
+   * can't be made, your saved one goes in. Resolves true when there's something of Claude's to read.
+   */
+  async function attachDocs(docs) {
+    let res;
+    try {
+      res = await chrome.runtime.sendMessage({ type: 'documents', kinds: [...new Set(docs.map((d) => d.kind))], job: jobForClaude() });
+    } catch (e) {
+      res = { ok: false, error: e.message };
+    }
+    const why = (res && res.error) || 'no file came back';
+    let wait = false;
+    for (const { el, kind } of docs) {
+      const box = uploadBox(el);
+      const finish = (color, title) => { box.style.outline = color ? `2px solid ${color}` : ''; box.title = title || ''; };
+      if (!el.isConnected || el.files.length) { finish(''); continue; } // you attached one meanwhile
+      const made = res && res[kind];
+      const doc = made || (kind === 'resume' ? RESUME : null);
+      if (!doc) {
+        if (isRequired(el, questionFor(el))) { finish(COLORS.missing, `ApplyLog couldn't write a cover letter: ${why}`); wait = true; } else finish('');
+        continue;
+      }
+      await attach(el, doc);
+      await settle();
+      if (made) {
+        wait = true;
+        finish(COLORS.draft, `Written by Claude for this role from your resume${kind === 'resume' ? '' : ' and the job description'}. Open ApplyLog to read it before submitting.`);
+      } else finish(COLORS.profile, `Your saved resume. ApplyLog couldn't tailor it: ${why}`);
+    }
+    return wait;
+  }
+
+  /** Everything Claude is doing for this step, as one promise that resolves true if the step should wait for you. */
+  function claudeWork(rep) {
+    const jobs = [];
+    if (rep.asks.length) jobs.push(draftAnswers(rep.asks));
+    if (rep.docs.length) jobs.push(attachDocs(rep.docs));
+    return jobs.length ? Promise.all(jobs).then((waits) => waits.some(Boolean)) : null;
+  }
+
+  // The posting as this frame sees it, or the top page's when this form is embedded
+  const jobForClaude = () => {
+    const job = jobContext();
+    return PAGE_JOB && PAGE_JOB.description.length > job.description.length ? PAGE_JOB : job;
+  };
+
   /**
    * Sends written and multiple-choice questions to Claude in one batch, then fills what comes back.
    * Resolves true if the step should wait for you: a required question went unanswered, or Claude wrote something to read.
@@ -1258,9 +1330,7 @@
     });
     let res;
     try {
-      let job = jobContext();
-      if (PAGE_JOB && PAGE_JOB.description.length > job.description.length) job = PAGE_JOB;
-      res = await chrome.runtime.sendMessage({ type: 'draft', questions, job });
+      res = await chrome.runtime.sendMessage({ type: 'draft', questions, job: jobForClaude() });
     } catch (e) {
       res = { ok: false, error: e.message };
     }
@@ -1298,7 +1368,7 @@
 
   // ---------- Public API ----------
 
-  async function fill({ profile = {}, answers = [], resume = null, drafts = false, job = null, experience = [] }) {
+  async function fill({ profile = {}, answers = [], resume = null, drafts = false, tailor = false, job = null, experience = [] }) {
     P = { ...profile };
     P.fullName = [P.firstName, P.lastName].filter(Boolean).join(' ');
     P.preferredName = P.preferredName || P.firstName;
@@ -1312,19 +1382,20 @@
     LIB = answers;
     RESUME = resume && resume.data ? resume : null;
     DRAFTS = drafts;
+    TAILOR = drafts && tailor && !!RESUME;
     PAGE_JOB = job && job.description ? job : null;
     EXPERIENCE = (experience || []).filter((j) => j && (j.title || j.company));
     // Forms ask for the highest degree only, so your profile's school is the one entry
     EDUCATION = P.school ? [{ school: P.school, degree: P.degree, major: P.major,
       end: P.gradYear && gm >= 0 ? `${P.gradYear}-${String(gm + 1).padStart(2, '0')}` : P.gradYear }] : [];
-    report = { filled: [], saved: [], missing: [], asks: [] };
+    report = { filled: [], saved: [], missing: [], asks: [], docs: [] };
     seen = new WeakSet();
     grown = new WeakSet();
     steps = 0;
     const found = await pass();
-    const result = { ...report, drafting: report.asks.map((a) => a.q.slice(0, 120)) };
+    const result = { ...report, drafting: report.asks.map((a) => a.q.slice(0, 120)), docs: report.docs.map((d) => d.kind) };
     delete result.asks;
-    advance(report, found, report.asks.length ? draftAnswers(report.asks) : null);
+    advance(report, found, claudeWork(report));
     trackSteps();
 
     // Multi-step forms (Workday, LinkedIn Easy Apply) swap in new fields without
@@ -1337,10 +1408,10 @@
       timer = setTimeout(async () => {
         if (running) return;
         running = true;
-        report = { filled: [], saved: [], missing: [], asks: [] };
+        report = { filled: [], saved: [], missing: [], asks: [], docs: [] };
         try {
           const found = await pass();
-          advance(report, found, report.asks.length ? draftAnswers(report.asks) : null);
+          advance(report, found, claudeWork(report));
         } finally { running = false; }
       }, 800);
     });

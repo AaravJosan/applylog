@@ -278,15 +278,16 @@ async function showApplicationRecords() {
     meta.className = 'hint';
     meta.textContent = `${record.answers.length} saved answers${record.resume ? ` · Resume: ${record.resume.label} (${record.resume.name})` : ' · No resume selected'}`;
     details.append(meta);
-    if (record.resume && record.resume.data) {
+    for (const [file, label] of [[record.resume, 'Download saved resume'], [record.cover, 'Download saved cover letter']]) {
+      if (!file || !file.data) continue;
       const download = document.createElement('button');
-      download.type = 'button'; download.className = 'secondary'; download.textContent = 'Download saved resume';
+      download.type = 'button'; download.className = 'secondary'; download.textContent = label;
       download.addEventListener('click', () => {
-        const bin = atob(record.resume.data);
+        const bin = atob(file.data);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        const url = URL.createObjectURL(new Blob([bytes], { type: record.resume.type || 'application/octet-stream' }));
-        const a = document.createElement('a'); a.href = url; a.download = record.resume.name; a.click();
+        const url = URL.createObjectURL(new Blob([bytes], { type: file.type || 'application/octet-stream' }));
+        const a = document.createElement('a'); a.href = url; a.download = file.name; a.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
       details.append(download);
@@ -321,11 +322,17 @@ showApplicationRecords();
 
 // Drafting written answers through the native helper
 async function loadDrafts() {
-  const { draftsEnabled = true } = await chrome.storage.local.get('draftsEnabled');
+  const { draftsEnabled = true, tailorResume = true } = await chrome.storage.local.get(['draftsEnabled', 'tailorResume']);
   $('draftsEnabled').checked = draftsEnabled;
+  $('tailorResume').checked = tailorResume;
+  $('tailorResume').disabled = !draftsEnabled;
 }
 
-$('draftsEnabled').addEventListener('change', (e) => chrome.storage.local.set({ draftsEnabled: e.target.checked }));
+$('draftsEnabled').addEventListener('change', (e) => {
+  chrome.storage.local.set({ draftsEnabled: e.target.checked });
+  $('tailorResume').disabled = !e.target.checked;
+});
+$('tailorResume').addEventListener('change', (e) => chrome.storage.local.set({ tailorResume: e.target.checked }));
 
 $('testDrafts').addEventListener('click', async () => {
   const msg = $('draftsMsg');

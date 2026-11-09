@@ -61,7 +61,50 @@ function rememberStep(sender, answers) {
   }).catch(() => {});
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => { chrome.storage.session.remove(`steps_${tabId}`); });
+// The resume and cover letter Claude wrote for the job in each tab, as
+//   docs_<tabId>: { sig, origin, updated, title, company, base, resume?, cover? }   (files are { name, type, size, data })
+// kept so each step of a form, each frame and each click of Autofill gets the same files without
+// asking Claude again. The popup reads them to show you the files and to save what you submitted.
+let docWork = Promise.resolve();
+
+function documentsFor(sender, msg) {
+  const job = msg.job || {};
+  // One request at a time: a second frame asking for the same files waits, then finds them here
+  const run = docWork.then(async () => {
+    const { profile = {}, tailorResume = true } = await chrome.storage.local.get(['profile', 'tailorResume']);
+    const base = await getActiveResume();
+    const kinds = [...new Set(msg.kinds || [])].filter((k) => k === 'cover' || (k === 'resume' && tailorResume && base));
+    const key = `docs_${sender.tab.id}`;
+    let origin = sender.origin;
+    try { origin = new URL(sender.tab.url).origin; } catch (e) { /* no tab URL; use the frame's */ }
+    const sig = [job.title, job.company, base ? base.id : ''].join('|');
+    const { [key]: prev } = await chrome.storage.session.get(key);
+    const docs = prev && prev.sig === sig && prev.origin === origin ? prev : { sig, origin };
+    const need = kinds.filter((k) => !docs[k]);
+    let error = '';
+    if (need.length) {
+      const res = await ask({ type: 'documents', kinds: need, job, profile, resume: base });
+      if (res.ok) {
+        for (const k of need) if (res[k]) docs[k] = res[k];
+      } else {
+        error = /unknown message type/i.test(res.error || '') ? 'The drafting helper is out of date. Run native/install.sh again.'
+          : (res.error || 'The drafting helper returned nothing.');
+      }
+      Object.assign(docs, { updated: Date.now(), title: job.title || '', company: job.company || '', base: base ? base.label : '' });
+      if (docs.resume || docs.cover) await chrome.storage.session.set({ [key]: docs });
+    }
+    const reply = { ok: !error, error, resume: kinds.includes('resume') ? docs.resume : undefined, cover: kinds.includes('cover') ? docs.cover : undefined };
+    if (need.length) {
+      // Let an open popup show the files, or why there aren't any
+      chrome.runtime.sendMessage({ type: 'docsDone', tabId: sender.tab.id, ok: reply.ok, error }).catch(() => {});
+    }
+    return reply;
+  });
+  docWork = run.catch(() => {});
+  return run.catch((e) => ({ ok: false, error: e.message }));
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => { chrome.storage.session.remove([`steps_${tabId}`, `docs_${tabId}`]); });
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.type === 'stepAnswers') {
@@ -70,6 +113,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   }
   if (msg.type === 'ping') {
     ask({ type: 'ping' }).then(reply);
+    return true;
+  }
+  if (msg.type === 'documents') {
+    if (!sender.tab) return false;
+    documentsFor(sender, msg).then(reply);
     return true;
   }
   if (msg.type === 'draft') {

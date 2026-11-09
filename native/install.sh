@@ -32,7 +32,7 @@ ORIGINS="${ORIGINS%, }"
 # Install outside Downloads/Documents so macOS privacy prompts never block Chrome from starting it
 DEST="$HOME/Library/Application Support/ApplyLog"
 mkdir -p "$DEST"
-cp "$HERE/host.js" "$DEST/host.js"
+cp "$HERE/host.js" "$HERE/pdf.js" "$DEST/"
 
 # Chrome starts the helper with a bare PATH, so pin absolute paths in a launcher
 LAUNCHER="$DEST/applylog-host"

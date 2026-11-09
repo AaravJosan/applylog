@@ -228,6 +228,10 @@
     from your resume, your profile and the job description, using your Claude subscription. Drafts show in purple.</p>
   <section>
     <label class="check"><input id="draftsEnabled" type="checkbox"> Draft written answers with Claude</label>
+    <label class="check"><input id="tailorResume" type="checkbox"> Upload a resume tailored to each role</label>
+    <p class="hint">Claude reorders and rewords your selected resume for the job, using only what's already on it, and uploads
+      that as a PDF. Where a cover letter can only be uploaded, it writes one as a PDF too. Read both from the ApplyLog popup
+      before you submit. Turn this off to always upload your resume exactly as you saved it.</p>
     <p class="hint">Needs Claude Code installed and logged in, plus the helper from <code>native/install.sh</code>.
       Each application's drafts count toward your Claude plan's usage limits.</p>
     <button type="button" id="testDrafts" class="secondary">Check the drafting helper</button>
