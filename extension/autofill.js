@@ -1284,7 +1284,15 @@
     let wait = false;
     for (const { el, kind } of docs) {
       const box = uploadBox(el);
-      const finish = (color, title) => { box.style.outline = color ? `2px solid ${color}` : ''; box.title = title || ''; };
+      // Greenhouse swaps the upload buttons for the file's name once it's attached; the question's group stays
+      const group = el.closest('[role=group], .field-wrapper, fieldset');
+      const finish = (color, title) => {
+        box.style.outline = '';
+        const target = box.isConnected || !group ? box : group;
+        target.style.outline = color ? `2px solid ${color}` : '';
+        target.style.outlineOffset = '3px';
+        target.title = title || '';
+      };
       if (!el.isConnected || el.files.length) { finish(''); continue; } // you attached one meanwhile
       const made = res && res[kind];
       const doc = made || (kind === 'resume' ? RESUME : null);
