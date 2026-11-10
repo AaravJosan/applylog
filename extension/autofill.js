@@ -120,6 +120,7 @@
   };
 
   const LOCATION_KEYS = new Set(['location', 'city']);
+  const F1_STUDENT = /\bf ?1 (status|visa|student)|student in f ?1|curricular practical training|optional practical training/;
   const STOP = new Set(['the', 'a', 'an', 'to', 'of', 'in', 'for', 'and', 'or', 'you', 'your', 'are', 'do', 'is',
     'this', 'with', 'our', 'we', 'be', 'have', 'at', 'on', 'if', 'please', 'optional', 'required']);
 
@@ -301,6 +302,10 @@
         || ruleFor(norm([el.getAttribute('aria-label'), el.placeholder, el.name, el.id].join(' ')));
     }
     if ((key === 'workAuth' || key === 'sponsorship') && !aboutMyCountry(question)) return null; // yours to answer
+    // A U.S. citizen isn't on a student visa. Anyone else answers this themselves (and can have it remembered).
+    if (F1_STUDENT.test(norm(question)) && /^y/i.test(P.usCitizen || '') && (!P.country || P.country === 'United States')) {
+      return { key: 'f1Student', value: 'No', source: 'profile' };
+    }
     if (key && P[key]) return { key, value: P[key], source: 'profile' };
     const saved = question && savedAnswer(question);
     if (saved) return { key: key || 'saved', value: saved, source: 'saved' };
@@ -379,11 +384,20 @@
   const pickFor = (options, ans) => (ans.key === 'major' ? pickMajor(options, ans.value)
     : pickOption(options, ans.value) || (LOCATION_KEYS.has(ans.key) ? pickCountry(options) : null));
 
+  // Your city without the state some people type after it ("Santa Clara, CA")
+  const cityOnly = () => clean((P.city || '').split(',')[0]);
+
   function pickLocation(options) {
-    const city = norm(P.city);
-    const state = norm(P.state);
+    const city = norm(cityOnly());
+    if (!city) return null;
+    const state = norm(P.state || (P.city || '').split(',')[1]);
     const inCity = options.filter((o) => norm(o.text).startsWith(city));
-    return inCity.find((o) => state && norm(o.text).includes(state)) || inCity[0] || null;
+    // "Santa Clara, California, United States" over "Santa Clara, Villa Clara, Cuba"
+    const inCountry = inCity.filter((o) => P.country && countriesIn(o.text, true).has(P.country));
+    const pool = inCountry.length ? inCountry : inCity;
+    const places = (o) => norm(o.text).replace(/,/g, ' ').split(' ');
+    return pool.find((o) => state && (state.length <= 3 ? places(o).some((w) => w.startsWith(state)) : norm(o.text).includes(state)))
+      || pool[0] || null;
   }
 
   /** Your country as forms spell it; if it's blank, read it from your phone number's country code. */
@@ -531,7 +545,7 @@
   // that says "Bachelor's Degree" down to nothing, so degrees also search by their level.
   const DEGREE_WORDS = { bachelor: ['Bachelor'], master: ['Master'], doctorate: ['Doctor', 'PhD'], associate: ['Associate'] };
   function searchTerms(ans) {
-    if (LOCATION_KEYS.has(ans.key)) return [P.city || ans.value];
+    if (LOCATION_KEYS.has(ans.key)) return [cityOnly() || ans.value];
     if (ans.key === 'major') return [...new Set([ans.value, ...majorParts(ans.value)])];
     // Searches match the list's own wording, so "University of California, Berkeley" finds nothing
     // where "Berkeley" finds "University of California - Berkeley"
@@ -552,10 +566,15 @@
     let choice = state.options.length ? choose(asOptions(state), ans) : null;
     // Lists that only fill in as you type
     if (!choice && !state.options.length) {
+      const read = () => bridge(el, { op: 'read' });
+      let last = '[]';
       for (const text of searchTerms(ans)) {
         bridge(el, { op: 'search', text });
-        const s = await waitFor(() => { const r = bridge(el, { op: 'read' }); return r && r.options.length ? r : null; }, 3000);
-        choice = s && choose(asOptions(s), ans);
+        // Greenhouse's city lookup can take several seconds, and keeps showing the last search's results until it answers
+        const s = await waitFor(() => { const r = read(); return r && r.options.length && JSON.stringify(r.options) !== last ? r : null; }, 7000)
+          || read();
+        last = JSON.stringify((s && s.options) || []);
+        choice = s && s.options.length ? choose(asOptions(s), ans) : null;
         if (choice) break;
       }
       if (!choice) bridge(el, { op: 'search', text: '' }); // or the failed search stays in the box, looking like an answer
@@ -948,7 +967,8 @@
         if (ok) mark(el, ans.source, q, ans.key);
       }
       const st = bridge(el, { op: 'read' });
-      if (!ok && !(st || { value: [] }).value.length && !el.value) {
+      // A react-select's own value says whether it's answered; a search we just cleared can linger in its box
+      if (!ok && (st ? !st.value.length : !el.value)) {
         if (st && st.options.length && canAsk(q)) {
           askChoice(el, q, st.options, (i) => bridge(el, { op: 'select', index: i }),
             () => !(bridge(el, { op: 'read' }) || { value: [] }).value.length, { multi: st.multi, required: isRequired(el, q) });
