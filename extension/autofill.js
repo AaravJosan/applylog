@@ -160,13 +160,23 @@
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const norm = (s) => clean((s || '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_\-\[\].:*✱?()]+/g, ' ')).toLowerCase();
   const visible = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  // Web components (SmartRecruiters) keep a button's or option's words in the page and slot them into
-  // a shadow root, where the element itself reads as empty
+  // Web components (SmartRecruiters) keep a label's, button's or option's words in the page and slot them
+  // into a shadow root, where the element itself reads as empty, or as just the "*" beside the slot.
+  // Read text as it's shown: each <slot> stands for what's put in it, each shadow host for its shadow root.
+  function shownText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+    if (node.nodeType !== Node.ELEMENT_NODE || /^(script|style|template)$/.test(node.localName)) return '';
+    if (node.localName === 'slot') {
+      const given = node.assignedNodes({ flatten: true });
+      return (given.length ? given : [...node.childNodes]).map(shownText).join('');
+    }
+    return [...(node.shadowRoot || node).childNodes].map(shownText).join('');
+  }
   function textOf(el) {
     if (!el) return '';
     const own = clean(el.textContent);
-    const host = !own && el.querySelector && el.querySelector('slot') && el.getRootNode().host;
-    return host ? clean(host.textContent) : own;
+    if (!el.querySelector || !(el.shadowRoot || el.querySelector('slot'))) return own;
+    return clean(shownText(el)) || own;
   }
 
   // SmartRecruiters (and other forms built from web components) keep each real <input>
@@ -498,6 +508,26 @@
   const unfilled = (el, question, required) => mark(el, 'missing', question, required ? '' : 'optional');
 
   const isRequired = (el, question) => el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(question);
+
+  // Radios that are elements of their own (role=radio) rather than <input type=radio>.
+  // One that holds a real radio input is left to that input.
+  const customRadios = () => all('[role=radio]').filter((r) => r.tagName !== 'INPUT'
+    && !r.querySelector('input[type=radio]') && !(r.shadowRoot && r.shadowRoot.querySelector('input[type=radio]')));
+  const radioGroupOf = (r) => r.closest('[role=radiogroup]') || up(r);
+  const isChecked = (r) => (r.tagName === 'INPUT' ? r.checked : r.getAttribute('aria-checked') === 'true');
+  const radioText = (r) => (r.tagName === 'INPUT' ? [...(r.labels || [])].map(textOf).join(' ') || r.value
+    : r.getAttribute('label') || r.getAttribute('aria-label') || textOf(r));
+  /** A web-component group's question is its own label, shown from inside its shadow root. */
+  function radioQuestion(group, radios) {
+    const ids = group.getAttribute('aria-labelledby');
+    if (ids) {
+      const t = clean(ids.split(/\s+/).map((id) => textOf(byId(group, id))).join(' '));
+      if (t) return t.slice(0, 250);
+    }
+    if (group.getAttribute('aria-label')) return clean(group.getAttribute('aria-label')).slice(0, 250);
+    const label = group.shadowRoot && group.shadowRoot.querySelector('label, legend');
+    return (label && textOf(label).slice(0, 250)) || questionFor(radios[0], true);
+  }
 
   // ---------- Field types ----------
 
@@ -1055,7 +1085,7 @@
       } else unfilled(el, q, required);
     }
 
-    // Radio groups
+    // Radio groups: real radio inputs, and web-component radios (SmartRecruiters' <spl-radio role=radio>)
     const groups = new Map();
     for (const r of all('input[type=radio]')) {
       if (r.name && visible(r.closest('label') || r.parentElement || r)) {
@@ -1063,18 +1093,27 @@
         groups.get(r.name).push(r);
       }
     }
-    for (const group of groups.values()) {
-      if (!fresh(group[0]) || group.some((r) => r.checked)) continue;
-      const q = questionFor(group[0], true);
+    for (const r of customRadios()) {
+      const g = radioGroupOf(r);
+      if (g && visible(r)) {
+        if (!groups.has(g)) groups.set(g, []);
+        groups.get(g).push(r);
+      }
+    }
+    for (const [key, group] of groups) {
+      if (!fresh(group[0]) || group.some(isChecked)) continue;
+      const custom = typeof key !== 'string';
+      const q = custom ? radioQuestion(key, group) : questionFor(group[0], true);
       const ans = answerFor(group[0], q);
-      const opts = group.map((r) => ({ el: r, text: [...(r.labels || [])].map(textOf).join(' ') || r.value, value: r.value }));
+      const opts = group.map((r) => ({ el: r, text: radioText(r), value: custom ? r.getAttribute('label') || '' : r.value }));
       const choice = ans && pickOption(opts, ans.value);
-      const box = group[0].closest(CONTAINERS) || group[0];
-      if (choice) { choice.el.click(); mark(choice.el.closest('label') || choice.el, ans.source, q, ans.key); await settle(); }
+      const box = custom ? key : group[0].closest(CONTAINERS) || group[0];
+      const pick = (r) => (custom ? press(r) : r.click());
+      const required = isRequired(group[0], q) || /[*✱]/.test(q) || (custom && (key.hasAttribute('required') || key.getAttribute('aria-required') === 'true'));
+      if (choice) { pick(choice.el); mark(custom ? choice.el : choice.el.closest('label') || choice.el, ans.source, q, ans.key); await settle(); }
       else if (canAsk(q)) {
-        askChoice(box, q, opts.map((o) => clean(o.text)), (i) => opts[i].el.click(), () => !group.some((r) => r.checked),
-          { required: isRequired(group[0], q) || /[*✱]/.test(q) });
-      } else unfilled(box, q, isRequired(group[0], q) || /[*✱]/.test(q));
+        askChoice(box, q, opts.map((o) => clean(o.text)), (i) => pick(opts[i].el), () => !group.some(isChecked), { required });
+      } else unfilled(box, q, required);
     }
 
     // Checkbox lists ("Select all that apply"). A lone checkbox is a consent box and stays yours.
@@ -1521,6 +1560,10 @@
     }
     for (const r of all('input[type=radio]:checked')) {
       add(questionFor(r, true), [...(r.labels || [])].map(textOf).join(' ') || r.value);
+    }
+    for (const r of customRadios()) {
+      const g = radioGroupOf(r);
+      if (g && isChecked(r)) add(radioQuestion(g, [r]), radioText(r));
     }
     for (const b of all('button[aria-pressed=true]')) {
       if (/^(yes|no)$/i.test(textOf(b))) add(questionFor(b, true), textOf(b));
