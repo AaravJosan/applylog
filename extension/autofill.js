@@ -197,6 +197,23 @@
     return out.filter(Boolean).join(' ');
   };
 
+  // Jobvite keeps each upload's file field in an options pop-up at the end of the page, away from the
+  // "Resume" or "Cover Letter" button that opens it. Each button adds its pop-up in turn, so they pair in page order.
+  const uploadTrigger = (input) => {
+    if (!/jobvite\.com$/i.test(location.hostname)) return null;
+    const triggers = all('[jv-add-attachment], [data-jv-add-attachment]');
+    const popups = [...document.body.children].filter((c) => c.querySelector('input[type=file]'));
+    const i = popups.findIndex((p) => p.contains(input));
+    return (i >= 0 && popups.length === triggers.length && triggers[i]) || null;
+  };
+  // What such an upload is for: the page's own scripts know for sure, else the button's label
+  const uploadLabel = (input) => {
+    if (!/jobvite\.com$/i.test(location.hostname)) return '';
+    const own = (bridge(input, { op: 'upload-label' }) || {}).label;
+    const t = !own && uploadTrigger(input);
+    return own || (t ? (t.getAttribute('attachment-label') || t.getAttribute('data-attachment-label') || textOf(t)) : '');
+  };
+
   // ---------- Working out what a field is asking ----------
 
   function questionFor(el, ownLabelIsOption = false) {
@@ -962,7 +979,7 @@
     const files = all('input[type=file]');
     for (const input of files) {
       if (!fresh(input) || input.files.length || input.disabled) continue;
-      const q = norm([questionFor(input), input.name, input.id, input.getAttribute('data-automation-id'), hostHints(input)].join(' '));
+      const q = norm([questionFor(input), input.name, input.id, input.getAttribute('data-automation-id'), hostHints(input), uploadLabel(input)].join(' '));
       // SmartRecruiters' "Apply with resume" box parses the file into the form, over what we fill
       if (/apply with/.test(q)) continue;
       if (/cover/.test(q)) {
@@ -975,7 +992,7 @@
         if (TAILOR) askDoc(input, 'resume');
         else {
           await attach(input, RESUME);
-          mark(input.closest('div') || input, 'profile', '', 'resume');
+          mark(uploadBox(input), 'profile', '', 'resume');
         }
       }
     }
@@ -1316,7 +1333,7 @@
 
   // ---------- A resume and cover letter written for this role ----------
 
-  const uploadBox = (input) => input.closest('div') || up(input) || input;
+  const uploadBox = (input) => uploadTrigger(input) || input.closest('div') || up(input) || input;
   // Greenhouse offers "Enter manually" beside the upload; the letter is typed into that box instead
   const canTypeInstead = (input) => {
     const group = input.closest('[role=group], .field-wrapper, fieldset');

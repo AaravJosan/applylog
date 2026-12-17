@@ -32,8 +32,14 @@
     let res = null;
     try {
       const req = JSON.parse(el.getAttribute('data-applylog-req') || '{}');
-      const p = selectProps(el);
-      if (p) {
+      const p = req.op === 'upload-label' ? null : selectProps(el);
+      if (req.op === 'upload-label') {
+        // Jobvite keeps each upload's file field in an options pop-up at the end of the page, away from
+        // its "Resume" or "Cover Letter" button; the pop-up shares the button's Angular scope, which names it
+        const ng = window.angular && window.angular.element(el);
+        const scope = ng && typeof ng.scope === 'function' && ng.scope();
+        res = { label: (scope && (scope.attachmentLabel || scope.pastedLabel)) || '' };
+      } else if (p) {
         const own = flat(p.options);
         const opts = own.length ? own : loaded.get(el) || [];
         if (req.op === 'read') {
