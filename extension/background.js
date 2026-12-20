@@ -106,7 +106,35 @@ function documentsFor(sender, msg) {
 
 chrome.tabs.onRemoved.addListener((tabId) => { chrome.storage.session.remove([`steps_${tabId}`, `docs_${tabId}`]); });
 
+// Sheet requests from the job search app on this computer, passed on by jobsearch.js.
+const APP_ORIGIN = 'http://localhost:4321';
+const APP_ACTIONS = ['list', 'sync'];
+
+async function sheetFor(sender, payload) {
+  let origin = '';
+  try { origin = new URL(sender.url).origin; } catch (e) { /* no URL: refused below */ }
+  if (origin !== APP_ORIGIN || !payload || !APP_ACTIONS.includes(payload.action)) return { error: 'ApplyLog doesn’t allow that.' };
+  const { webAppUrl, secret } = await chrome.storage.sync.get({ webAppUrl: '', secret: '' });
+  if (!webAppUrl) return { error: 'Connect ApplyLog to your Google Sheet in its settings first.' };
+  let text;
+  try {
+    const res = await fetch(webAppUrl, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ ...payload, secret })
+    });
+    text = await res.text();
+  } catch (e) { return { error: 'ApplyLog couldn’t reach Google. Check your connection.' }; }
+  try { return { data: JSON.parse(text) }; }
+  catch (e) { return { error: 'Google didn’t answer as expected. Check that you’re signed in to the account that owns the sheet.' }; }
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg.type === 'sheet') {
+    sheetFor(sender, msg.payload).then(reply);
+    return true;
+  }
   if (msg.type === 'stepAnswers') {
     rememberStep(sender, msg.answers || []);
     return false;

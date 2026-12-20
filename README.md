@@ -132,7 +132,8 @@ extension/
   bridge.js          Small page-side helper for React dropdowns
   resumes.js         Saved resumes and which one is selected
   options.html/js    Settings page
-  background.js      Passes draft requests to the native helper
+  background.js      Passes draft requests to the native helper, and sheet requests from the job search app
+  jobsearch.js       Syncs the job search app on localhost:4321 with your sheet
   icons/
 native/
   host.js            Drafting helper: runs the claude CLI (native messaging host)
