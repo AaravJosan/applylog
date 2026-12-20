@@ -76,6 +76,8 @@ function doPost(e) {
     if (data.action === 'outreachList') return json_(outreachList_(data));
     if (data.action === 'outreachSave') return json_(outreachSave_(data));
     if (data.action === 'dashboard') return json_(dashboard_());
+    if (data.action === 'list') return json_({ ok: true, sheet: SpreadsheetApp.getActiveSpreadsheet().getName(), jobs: listJobs_(sheet) });
+    if (data.action === 'sync') return json_({ ok: true, results: (data.changes || []).map((c) => syncJob_(sheet, c)) });
 
     const row = findRowByUrl_(sheet, data.url);
 
@@ -105,20 +107,7 @@ function doPost(e) {
         syncCompany_(sheet, row, changed);
         return json_({ ok: true, action: 'updated', row: row });
       }
-      // A new job starts with what you already have at that company, unless
-      // the popup set something new, which then applies company-wide.
-      const known = companyShared_(sheet, company, -1);
-      const changed = [];
-      Object.keys(SHARED).forEach((f) => {
-        const i = SHARED[f] - 2;
-        if (values[i] === SHARED_DEFAULTS[f] && known[f]) values[i] = clean_(known[f]);
-        else if (values[i] !== (known[f] || SHARED_DEFAULTS[f])) changed.push(SHARED[f]);
-      });
-      // Set cells directly: appendRow is rejected on a sheet holding a table
-      const next = sheet.getLastRow() + 1;
-      sheet.getRange(next, 1, 1, HEADERS.length).setValues([[now].concat(values, [now, nextAction, dueDate || ''])]);
-      syncCompany_(sheet, next, changed);
-      return json_({ ok: true, action: 'added', row: next });
+      return json_({ ok: true, action: 'added', row: addJob_(sheet, values, company, now, nextAction, dueDate) });
     }
 
     return json_({ ok: false, error: 'Unknown action' });
@@ -127,6 +116,83 @@ function doPost(e) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Adds a job at the bottom and returns its row. `values` follows FIELDS. */
+function addJob_(sheet, values, company, added, nextAction, dueDate) {
+  // A new job starts with what you already have at that company, unless
+  // something new was set, which then applies company-wide.
+  const known = companyShared_(sheet, company, -1);
+  const changed = [];
+  Object.keys(SHARED).forEach((f) => {
+    const i = SHARED[f] - 2;
+    if (values[i] === SHARED_DEFAULTS[f] && known[f]) values[i] = clean_(known[f]);
+    else if (values[i] !== (known[f] || SHARED_DEFAULTS[f])) changed.push(SHARED[f]);
+  });
+  // Set cells directly: appendRow is rejected on a sheet holding a table
+  const next = sheet.getLastRow() + 1;
+  sheet.getRange(next, 1, 1, HEADERS.length).setValues([[added].concat(values, [new Date(), nextAction, dueDate || ''])]);
+  syncCompany_(sheet, next, changed);
+  return next;
+}
+
+/** Every job, for the job search app. */
+function listJobs_(sheet) {
+  const last = sheet.getLastRow();
+  if (last < 2) return [];
+  const when = (v, format) => (v instanceof Date
+    ? Utilities.formatDate(v, Session.getScriptTimeZone(), format) : String(v || ''));
+  return sheet.getRange(2, 1, last - 1, HEADERS.length).getValues().map((v, i) => {
+    const job = { row: i + 2, added: when(v[0], 'M/d/yyyy H:mm:ss'), updated: when(v[UPDATED_COL - 1], 'M/d/yyyy H:mm:ss') };
+    FIELDS.forEach((f, j) => { job[f] = String(v[j + 1]); });
+    job.nextAction = String(v[ACTION_COL - 1] || '');
+    job.dueDate = when(v[DUE_COL - 1], 'yyyy-MM-dd');
+    return job;
+  }).filter((job) => job.title.trim());
+}
+
+/**
+ * One change from the job search app. `fields` holds only what changed.
+ * { add: true, fields }, or { row, was: { url, title, company }, fields }
+ */
+function syncJob_(sheet, change) {
+  try {
+    const fields = change.fields || {};
+    let row = change.add ? findRowByUrl_(sheet, fields.url) : findJob_(sheet, change);
+    if (change.add && row < 0) {
+      const values = FIELDS.map((f) => cleanCell_(fields[f]));
+      row = addJob_(sheet, values, fields.company, new Date(), cleanCell_(fields.nextAction), parseDate_(fields.dueDate));
+      SpreadsheetApp.flush();
+      return { ok: true, row: row };
+    }
+    if (row < 0) return { ok: false, error: 'That job is no longer in the sheet.' };
+    const shared = [];
+    Object.keys(fields).forEach((f) => {
+      const i = FIELDS.indexOf(f);
+      if (i >= 0) sheet.getRange(row, i + 2).setValue(cleanCell_(fields[f]));
+      else if (f === 'nextAction') sheet.getRange(row, ACTION_COL).setValue(cleanCell_(fields[f]));
+      else if (f === 'dueDate') sheet.getRange(row, DUE_COL).setValue(parseDate_(fields[f]) || '');
+      if (SHARED[f]) shared.push(SHARED[f]);
+    });
+    sheet.getRange(row, UPDATED_COL).setValue(new Date());
+    syncCompany_(sheet, row, shared);
+    SpreadsheetApp.flush();
+    return { ok: true, row: row };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+/** The row a change is about, even if the sheet was sorted since it was read. */
+function findJob_(sheet, change) {
+  const last = sheet.getLastRow();
+  const was = change.was || {};
+  if (last < 2) return -1;
+  const rows = sheet.getRange(2, 1, last - 1, HEADERS.length).getValues();
+  const same = (r) => r && String(r[4]) === String(was.url) && String(r[1]) === String(was.title) && String(r[2]) === String(was.company);
+  if (same(rows[change.row - 2])) return change.row;
+  const i = rows.findIndex(same);
+  return i >= 0 ? i + 2 : -1;
 }
 
 /**
@@ -405,8 +471,11 @@ function findRowByUrl_(sheet, url) {
 }
 
 /** Trim, cap length, and block spreadsheet formula injection. */
-function clean_(v) {
-  let s = String(v == null ? '' : v).trim().slice(0, 2000);
+function clean_(v) { return cleanCell_(String(v == null ? '' : v).trim().slice(0, 2000)); }
+
+/** The same, up to what a cell can hold, so syncing never shortens long notes. */
+function cleanCell_(v) {
+  let s = String(v == null ? '' : v).trim().slice(0, 49000);
   if (/^[=+\-@]/.test(s)) s = "'" + s;
   return s;
 }
